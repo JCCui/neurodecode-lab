@@ -1,0 +1,1191 @@
+"""Versioned numerical kernels. Also bundled verbatim in replay.py."""
+
+import hashlib
+import json
+import io
+import zipfile
+import csv
+import math
+from functools import lru_cache
+import sys
+import platform
+import numpy as np
+
+VERSION = "1.0.0"
+CANDIDATES = [8, 10, 12, 15]
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def digest(x):
+    a = np.asarray(x, dtype="<f8", order="C")
+    return hashlib.sha256(str(a.shape).encode() + a.tobytes()).hexdigest()
+
+
+def input_fingerprints(x):
+    # The exact fingerprint stays authoritative. The second digest handles libm
+    # differences between WebAssembly and desktop Python on synthetic trials.
+    a = np.asarray(x, dtype="<f8", order="C")
+    quantized = np.rint(a * 1e6).astype("<i8")
+    return dict(
+        fingerprint=digest(a),
+        portable_sha256=hashlib.sha256(str(a.shape).encode() + quantized.tobytes()).hexdigest(),
+    )
+
+
+def clean(x):
+    if isinstance(x, np.ndarray):
+        return clean(x.tolist())
+    if isinstance(x, np.generic):
+        return x.item()
+    if isinstance(x, (list, tuple)):
+        return [clean(v) for v in x]
+    if isinstance(x, dict):
+        return {str(k): clean(v) for k, v in x.items()}
+    return x
+
+
+def valid(x, ndim):
+    x = np.asarray(x)
+    require(
+        x.ndim == ndim and x.size and x.dtype.kind in "fiu" and np.isfinite(x).all(),
+        f"需要 {ndim} 维有限实数数组",
+    )
+    return x.astype(float, copy=False)
+
+
+def peak_hz(x, fs):
+    x = valid(x, 1)
+    require(
+        np.isfinite(fs) and fs > 0 and len(x) >= 2 and np.ptp(x) > 0,
+        "采样率无效、输入太短或无交流分量",
+    )
+    a = abs(np.fft.rfft(x - x.mean()))[1:]
+    k = np.flatnonzero(np.isclose(a, a.max(), rtol=1e-12, atol=0))[0] + 1
+    return float(k * fs / len(x))
+
+
+def trial_cov(x):
+    x = valid(x, 2)
+    require(x.shape[1] >= 2, "T 必须 ≥ 2")
+    z = x - x.mean(axis=1, keepdims=True)
+    return z @ z.T / (x.shape[1] - 1)
+
+
+def case(seed=42, amp=2):
+    t = np.arange(512) / 256
+    noise = np.random.default_rng(seed).normal(0, 0.65, (3, 512))
+    s = sum(
+        a * np.sin(2 * np.pi * f * t) for a, f in [(0.4, 10), (0.85, 12), (amp, 20)]
+    )
+    return np.array([1.0, 0.8, 1.2])[:, None] * s + noise, noise
+
+
+def basis(x):
+    c = x - x.mean(axis=1, keepdims=True)
+    u, s, _ = np.linalg.svd(c.T, full_matrices=False)
+    keep = s > np.finfo(float).eps * max(c.shape) * s[0]
+    require(keep.any(), "去均值后秩为 0，无法计算相关")
+    return u[:, keep]
+
+
+def reference(f, fs, n, h):
+    require(
+        np.isfinite(f) and np.isfinite(fs) and f > 0 and h * f < fs / 2,
+        "候选及其谐波须为正且严格低于 Nyquist 频率",
+    )
+    phase = 2 * np.pi * f * np.arange(1, h + 1)[:, None] * (np.arange(n) / fs)
+    return np.vstack([np.sin(phase), np.cos(phase)])
+
+
+def cca(x, fs, candidates, h, detail=False):
+    x = valid(x, 2)
+    require(isinstance(h, int) and 1 <= h <= 12, "阶数应为 1–12 的整数")
+    n = x.shape[-1]
+    require(
+        len(candidates) >= 2 and len(set(candidates)) == len(candidates),
+        "至少两个不重复的候选",
+    )
+    require(n > x.shape[0] + 2 * h + 1, "窗口太短，两子空间可能被迫相交")
+    q = basis(x)
+    scores, traces = [], []
+    for f in candidates:
+        y = reference(f, fs, n, h)
+        r = basis(y)
+        u, s, vt = np.linalg.svd(q.T @ r, full_matrices=False)
+        scores.append(min(float(s[0]), 1.0))
+        if detail:
+            traces.append(
+                dict(
+                    ref=y,
+                    proj=[q @ u[:, 0], r @ vt[0]],
+                    rank=r.shape[1],
+                    cross=q.T @ r,
+                    singular=s,
+                )
+            )
+    order = np.argsort(-np.array(scores), kind="stable")
+    tied = abs(scores[order[0]] - scores[order[1]]) <= 1e-12
+    return dict(
+        scores=scores,
+        pred=None if tied else candidates[order[0]],
+        rank=q.shape[1],
+        order=[candidates[i] for i in order],
+        traces=traces,
+        warning=(
+            "并列，无法判定"
+            if tied
+            else (
+                "短窗高自由度，相关可能偏高"
+                if n < 10 * (2 * h + x.shape[0])
+                else "已按实际秩计算" if q.shape[1] < x.shape[0] else ""
+            )
+        ),
+    )
+
+
+@lru_cache(maxsize=64)
+def first_input(seed, amp):
+    x, noise = case(seed, amp)
+    x.flags.writeable = noise.flags.writeable = False
+    return x, noise
+
+
+def first(c):
+    x, noise = first_input(c["seed"], c["amp"])
+    xw = x[:, : c["n"]]
+    n = xw.shape[1]
+    z = xw - xw.mean(axis=1, keepdims=True)
+    f = np.fft.rfftfreq(n, 1 / 256)
+    fft = np.fft.rfft(z)
+    power = (abs(fft) ** 2).mean(axis=0)
+    result = cca(xw, 256, CANDIDATES, c["h"], True)
+    return dict(
+        **result,
+        x=xw,
+        fs=256,
+        channels=["O1", "Oz", "O2"],
+        freq=f,
+        power=power,
+        fftAbs=abs(fft) ** 2,
+        phases=np.angle(fft),
+        means=xw.mean(axis=1),
+        candidates=CANDIDATES,
+        **input_fingerprints(x),
+        noise=digest(noise),
+        span=[0, n],
+        shape=x.shape,
+        metrics={
+            "主峰 Hz": f[power.argmax()],
+            "预测 Hz": result["pred"],
+            **{f"{v} Hz · ρ": r for v, r in zip(CANDIDATES, result["scores"])},
+        },
+        steps=[
+            "固定噪声与三通道混合",
+            "按样本截取",
+            "去均值",
+            "正余弦参考",
+            "SVD 子空间 CCA",
+            "最大值判决",
+        ],
+        limit="单个合成窗口，不估计准确率。20 Hz 也可能是独立干扰，仅凭相关无法断定生理来源或意图。",
+    )
+
+
+def paired(c):
+    g = np.random.default_rng(c["seed"])
+    labels = g.permutation(np.repeat(CANDIDATES, 8))
+    t = np.arange(512) / 256
+    trials = []
+    for f in labels:
+        a = g.uniform(0.12, 0.65)
+        s = a * np.sin(2 * np.pi * f * t + g.uniform(0, 6.28)) + 0.2 * np.sin(
+            4 * np.pi * f * t + g.uniform(0, 6.28)
+        )
+        trials.append(
+            g.uniform(0.5, 1.5, (3, 1)) * s + g.normal(0, g.uniform(0.9, 2.2), (3, 512))
+        )
+    rows = []
+    for n in [128, 256, 512]:
+        preds = [cca(x[:, :n], 256, CANDIDATES, c["h"])["pred"] for x in trials]
+        hits = int(np.sum(labels == preds))
+        p = hits / len(labels)
+        rows.append(
+            dict(
+                n=n,
+                hits=hits,
+                total=len(labels),
+                preds=preds,
+                se=np.sqrt(p * (1 - p) / len(labels)),
+                cm=confusion_matrix(labels, preds, labels=CANDIDATES),
+            )
+        )
+    return dict(
+        rows=rows,
+        labels=labels,
+        x=trials[0],
+        fs=256,
+        channels=["O1", "Oz", "O2"],
+        shape=np.shape(trials),
+        span=[0, 512],
+        **input_fingerprints(trials),
+        metrics={
+            f"{row['n']/256:g} s 正确率": row["hits"] / len(labels) for row in rows
+        },
+        steps=[
+            "32 个独立合成试次，每类 8 个",
+            "同起点截取",
+            "逐试次 CCA",
+            "按已知标签配对计数",
+        ],
+        limit="同一开发批次的配对结果。无训练，均匀猜测基线 25%。标准误为二项近似，不能推断个体或总体优劣。",
+    )
+
+
+def filtering(x, fs, notch=0, band=False, low=8, high=30):
+    y = x.copy()
+    if notch:
+        require(0 < notch < fs / 2, "陷波频率应低于采样率的一半")
+        y = signal.filtfilt(*signal.iirnotch(notch, 30, fs), y)
+    if band:
+        require(0 < low < high < fs / 2, "带通上下限须递增，且低于 Nyquist 频率")
+        y = signal.sosfiltfilt(
+            signal.butter(4, [low, high], fs=fs, btype="band", output="sos"), y
+        )
+    return y
+
+
+def spectrum(x, fs, window):
+    w = signal.get_window(window, len(x))
+    amp = abs(np.fft.rfft((x - x.mean()) * w)) / w.sum() * 2
+    amp[0] /= 2
+    if len(x) % 2 == 0:
+        amp[-1] /= 2
+    f, p = signal.welch(x, fs, nperseg=min(len(x), max(8, int(fs))), window=window)
+    return dict(freq=np.fft.rfftfreq(len(x), 1 / fs), amp=amp, welch=p, wf=f)
+
+
+def inspect_signal(c, x, fs):
+    require(c["channel"] < len(x), "通道编号超出范围")
+    a = c["start"]
+    end = min(a + c["length"], x.shape[-1])
+    require(end - a >= 16, "至少保留 16 个采样点")
+    require(x.shape[-1] >= 32, "滤波前至少需要 32 个采样点")
+    data = x[c["channel"]]
+    y = filtering(data, fs, c["notch"], c["band"], c["low"], c["high"])
+    z = [data[a:end], y[a:end]]
+    before, after = [spectrum(v, fs, c["window"]) for v in z]
+    metrics = {
+        "FFT 间距 Hz": fs / (end - a),
+        "滤前 RMS µV": np.sqrt(np.mean(z[0] ** 2)),
+        "滤后 RMS µV": np.sqrt(np.mean(z[1] ** 2)),
+    }
+    for f in (10, 50):
+        if f <= fs / 2:
+            k = abs(before["freq"] - f).argmin()
+            metrics[f"{before['freq'][k]:g} Hz 保留率"] = (
+                after["amp"][k] / before["amp"][k] if before["amp"][k] > 1e-10 else None
+            )
+    return dict(
+        **input_fingerprints(x),
+        fs=fs,
+        shape=x.shape,
+        span=[a, end],
+        x=z,
+        channels=["原始", "处理后"],
+        before=before,
+        after=after,
+        metrics=metrics,
+        steps=["完整单通道"]
+        + ([f"{c['notch']} Hz 陷波 Q=30"] if c["notch"] else [])
+        + (["四阶 Butterworth 带通"] if c["band"] else [])
+        + ["截取", "去均值与加窗 FFT / Welch"],
+        limit="离线前后向滤波，端点可能出现瞬态。保留率取最近的离散频点，分母近零时不报告。Welch 至多 1 秒一段，50% 重叠。",
+    )
+
+
+def demo_signal(c):
+    t = np.arange(2048) / 256
+    base = np.sin(2 * np.pi * c["tone"] * t)
+    mains = np.sin(2 * np.pi * 50 * t)
+    x = np.array([base + mains, 0.7 * base + 1.4 * mains, 1.2 * base + 0.35 * mains])
+    return inspect_signal(c, x, 256)
+
+
+def audit(groups, train, test, fitted, allow=False):
+    shared = set(groups[train]) & set(groups[test])
+    require(allow or not shared, "源试次跨集合，已拒绝评估")
+    require(set(fitted) <= set(train), "拟合包含非训练样本")
+    require(not set(train) & set(test), "训练与测试索引重合")
+    return sorted(shared)
+
+
+def binary(y, p, score=None):
+    require(
+        len(y) == len(p)
+        and len(y) > 0
+        and set(y) <= set([0, 1])
+        and set(p) <= set([0, 1]),
+        "二分类输入不合法",
+    )
+    cm = confusion_matrix(y, p, labels=[0, 1])
+    tn, fp, fn, tp = map(int, cm.ravel())
+    rec = tp / (tp + fn) if tp + fn else None
+    both = len(set(y)) == 2
+    metrics = {
+        "准确率": (tp + tn) / len(y),
+        "召回率": rec,
+        "精确率": tp / (tp + fp) if tp + fp else None,
+        "平衡准确率": (rec + tn / (tn + fp)) / 2 if both else None,
+        "AP": average_precision_score(y, score) if both and score is not None else None,
+    }
+    reason = []
+    if not both:
+        reason.append("缺少真实类别，无法评价完整区分能力")
+    if not tp + fp:
+        reason.append("无正预测，精确率无分母")
+    if score is None:
+        reason.append("无连续评分，AP 不可用")
+    return dict(metrics=metrics, cm=cm, reason="。".join(reason))
+
+
+def classify(z, y, train, test):
+    require(len(set(y[train])) == 2, "训练折缺类")
+    model = LDA(solver="lsqr", shrinkage="auto").fit(z[train], y[train])
+    score = model.decision_function(z[test])
+    preds = model.predict(z[test])
+    majority = int(np.bincount(y[train]).argmax())
+    return dict(
+        **binary(y[test], preds, score),
+        preds=preds,
+        labels=y[test],
+        decision=score,
+        baseline=binary(y[test], np.full(len(test), majority)),
+        coef=model.coef_,
+        bias=model.intercept_,
+        train_counts=np.bincount(y[train], minlength=2),
+        test_counts=np.bincount(y[test], minlength=2),
+    )
+
+
+def csp(x, y, reg):
+    require(len(set(y)) == 2, "CSP 训练需要两类")
+    cov = np.array([trial_cov(t) for t in x])
+    tr = cov.trace(axis1=1, axis2=2)
+    require((tr > 0).all(), "空试次无法做迹归一化")
+    cov /= tr[:, None, None]
+    s = [
+        (1 - reg) * cov[y == i].mean(axis=0) + reg * np.eye(x.shape[1]) / x.shape[1]
+        for i in (0, 1)
+    ]
+    lam, W = linalg.eigh(s[1], s[0] + s[1])
+    return lam, W[:, [0, -1]].T, np.linalg.inv(W.T)[:, [0, -1]]
+
+
+def mi_data(c):
+    g = np.random.default_rng(c["seed"])
+    labels = g.permutation(np.repeat([0, 1], 24))
+    t = np.arange(512) / 256
+    x = []
+    for lab in labels:
+        sources = np.array(
+            [np.sin(2 * np.pi * f * t + g.uniform(0, 6.28)) for f in [11, 12]]
+        )
+        strength = np.exp(g.normal(0, 0.46, 2)) * (
+            [1.35, 0.65] if lab else [0.65, 1.35]
+        )
+        mix = np.array([[1, 0.12], [0.2, 0.92], [0.7, 0.38], [0.35, 0.65]]) + g.normal(
+            0, 0.22, (4, 2)
+        )
+        x.append((mix * strength) @ sources + g.normal(0, c["noise"], (4, 512)))
+    return np.array(x), labels
+
+
+def windows(filt, labels, ids):
+    starts = [0, 128, 256]
+    groups = np.repeat(ids, 3)
+    x = np.array([filt[i, :, a : a + 256] for i in ids for a in starts])
+    return x, labels[groups], groups, np.tile(starts, len(ids))
+
+
+def mi_fit(x, y, groups, starts, train, test, reg, unsafe=False):
+    shared = audit(groups, train, test, train, unsafe)
+    lam, F, P = csp(x[train], y[train], reg)
+    projected = F @ x
+    z = np.log(np.maximum(projected.var(axis=-1), 1e-12))
+    overlaps = [
+        (groups[i], starts[i], starts[j], 256 - abs(starts[i] - starts[j]))
+        for i in train
+        for j in test
+        if groups[i] == groups[j] and abs(starts[i] - starts[j]) < 256
+    ]
+    return dict(
+        **classify(z, y, train, test),
+        lam=lam,
+        filters=F,
+        patterns=P,
+        z=z,
+        all_labels=y,
+        projection=projected[test[0]],
+        overlaps=overlaps,
+        split=dict(
+            train=train,
+            test=test,
+            fit=train,
+            groups=groups,
+            shared=shared,
+            starts=starts,
+            length=256,
+        ),
+    )
+
+
+def mi(c):
+    raw, labels = mi_data(c)
+    # Partition original trials first, filter each trial independently.
+    ids = np.arange(len(raw))
+    require(c["low"] < c["high"], "带通下界必须低于上界")
+    filt = filtering(raw, 256, 0, True, c["low"], c["high"])
+    left, right = [windows(filt, labels, group) for group in [ids[:32], ids[32:]]]
+    data = tuple(np.concatenate([a, b]) for a, b in zip(left, right))
+    ix = np.arange(len(data[0]))
+    good = mi_fit(*data, ix[:96], ix[96:], c["reg"])
+    shuffled = np.random.default_rng(c["seed"] + 3).permutation(ix)
+    bad = mi_fit(*data, shuffled[:96], shuffled[96:], c["reg"], True)
+    return dict(
+        **good,
+        bad=bad,
+        **input_fingerprints(raw),
+        fs=256,
+        shape=raw.shape,
+        span=[0, 512],
+        x=raw[32],
+        channels=["C3", "C4", "Cz", "CPz"],
+        excluded=0,
+        steps=[
+            "48 个独立合成试次，前 32 训练、后 16 留出",
+            "逐试次零相位带通",
+            "每试次 3 窗",
+            "训练折 CSP",
+            "两端对数方差",
+            "训练折 LDA",
+        ],
+        limit="两种节律、随机混合与类相关方差。0 左、1 右。报告按窗口计数，窗之间相关。仅支持同分布试次的开发评估，不能推断跨人表现。",
+    )
+
+
+def segment(x, events, labels, fs, offset=0):
+    pre, post = round(fs * 0.2), round(fs * 0.8)
+    epochs = []
+    kept = []
+    for i, event in enumerate(events):
+        a, b = event + offset - pre, event + offset + post
+        if a < 0 or b > x.shape[1]:
+            continue
+        epoch = x[:, a:b]
+        epochs.append(epoch - epoch[:, :pre].mean(axis=1, keepdims=True))
+        kept.append(i)
+    require(epochs, "没有完整事件")
+    return np.array(epochs), np.asarray(labels)[kept], kept
+
+
+def erp(c):
+    fs = 256
+    g = np.random.default_rng(c["seed"])
+    events = np.r_[3, np.arange(120) * 384 + 128, 120 * 384 + 60]
+    y = np.r_[
+        0, np.concatenate([g.permutation([0] * 16 + [1] * 4) for _ in range(6)]), 1
+    ]
+    raw = g.normal(0, 3 * c["noise"], (3, 120 * 384 + 80))
+    t = np.arange(180) / fs
+    for e, target in zip(events[1:-1], y[1:-1]):
+        center = g.normal(0.34, 0.045)
+        pulse = np.exp(-0.5 * ((t - center) / 0.055) ** 2)
+        raw[:, e : e + 180] += (
+            np.array([0.5, 0.8, 1.0])[:, None]
+            * pulse
+            * (g.normal(3.5, 0.9) if target else g.normal(0.1, 0.6))
+        )
+    ep, labels, kept = segment(raw, events, y, fs, round(c["shift"] * fs / 1000))
+    a = 51 + round(c["feature"] * fs / 1000)
+    z = ep[:, :, a : a + round(0.15 * fs)].mean(axis=2)
+    ix = np.arange(len(ep))
+    train = ix[:80]
+    test = ix[80:]
+    audit(np.array(kept), train, test, train)
+    info = classify(z, labels, train, test)
+    means = [ep[test][labels[test] == lab, 2].mean(axis=0) for lab in [0, 1]]
+    return dict(
+        **info,
+        example=binary(np.r_[np.zeros(80), np.ones(20)], np.zeros(100)),
+        split=dict(
+            train=train,
+            test=test,
+            fit=train,
+            groups=kept,
+            events=events,
+            window=[a, a + 38],
+        ),
+        all_labels=labels,
+        z=z,
+        excluded=len(events) - len(kept),
+        shape=ep.shape,
+        x=[ep[test[0], 2], *means],
+        channels=["单次 Pz", "非目标平均", "目标平均"],
+        span=[-51, 205],
+        **input_fingerprints(raw),
+        fs=fs,
+        steps=[
+            "合成目标 20%，响应峰时与强度波动",
+            "按触发分段",
+            "前 51 点基线校正",
+            "每通道 150 ms 均值",
+            "80 训练 / 40 留出",
+            "LDA",
+        ],
+        limit="正类 1 为目标，0 为非目标。每个事件独立成段，固定窗宽约 150 ms。更改窗口后只作开发对照。AP 按召回增量加权精确率。",
+    )
+
+
+def array_load(raw):
+    fp = io.BytesIO(raw)
+    v = np.lib.format.read_magic(fp)
+    require(v in [(1, 0), (2, 0)], "只支持数值型 NPY v1/v2")
+    shape, _, dtype = (
+        np.lib.format.read_array_header_1_0
+        if v == (1, 0)
+        else np.lib.format.read_array_header_2_0
+    )(fp)
+    require(
+        dtype.kind in "iuf"
+        and dtype.itemsize <= 8
+        and 1 <= len(shape) <= 3
+        and all(0 < n <= 1000000 for n in shape)
+        and math.prod(shape) <= 1000000,
+        "不允许对象、非实数、空数组或超过百万个元素",
+    )
+    require(math.prod(shape) * dtype.itemsize == len(raw) - fp.tell(), "数组长度不符")
+    return np.load(io.BytesIO(raw), allow_pickle=False)
+
+
+def load_data(c, raw):
+    require(0 < len(raw) <= 4194304, "只支持 4 MiB 以内的本机文件")
+    fmt = c["fmt"]
+    names = []
+    labels = None
+    fs = c["fs"]
+    unit = c["unit"]
+    axis = c["axis"]
+    if fmt == "npy":
+        x = array_load(raw)
+    elif fmt == "npz":
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            files = z.infolist()
+            require(
+                len(files) <= 4
+                and len(set(z.namelist())) == len(files)
+                and sum(v.file_size for v in files) <= 8 * 1024**2
+                and all(
+                    v.compress_type in (0, 8)
+                    and v.file_size <= max(v.compress_size * 300, 1024)
+                    for v in files
+                ),
+                "压缩开销过大或格式不支持",
+            )
+            key = next(
+                (v for v in ("x.npy", "eeg.npy", "arr_0.npy") if v in z.namelist()),
+                None,
+            )
+            require(key, "NPZ 需要 x、eeg 或 arr_0 数组")
+            x = array_load(z.read(key))
+            if "y.npy" in z.namelist():
+                labels = valid(array_load(z.read("y.npy")), 1)
+    elif fmt == "csv":
+        doc = raw.decode("utf-8-sig")
+        require(
+            doc.count(",") + doc.count("\n") <= 1000000 and doc.count("\n") <= 100000,
+            "CSV 行列太多",
+        )
+        rows = csv.reader(io.StringIO(doc))
+        first = next(rows)
+        try:
+            [float(v) for v in first]
+            table = [first]
+        except ValueError:
+            require(
+                axis == "TC" and all(v.strip() and len(v) <= 60 for v in first),
+                "CSV 表头需选择时间 × 通道且名称非空",
+            )
+            names = first
+            table = []
+        table.extend(rows)
+        x = np.asarray(table, dtype=float)
+    else:
+        import edfio
+
+        require(raw.startswith(b"0       ") and len(raw) >= 512, "EDF 文件头错误")
+        ns = int(raw[252:256])
+        require(
+            1 <= ns <= 65
+            and int(raw[184:192]) == 256 * (1 + ns)
+            and 0 < int(raw[236:244]) <= 100000,
+            "EDF 头部尺寸或记录数不支持",
+        )
+        require(
+            all(
+                0
+                < int(raw[256 + ns * 216 + 8 * i : 256 + ns * 216 + 8 * (i + 1)])
+                <= 1000000
+                for i in range(ns)
+            ),
+            "EDF 样本数异常",
+        )
+        data = edfio.read_edf(io.BytesIO(raw))
+        require(
+            len({v.sampling_frequency for v in data.signals}) == 1
+            and len({v.physical_dimension for v in data.signals}) == 1,
+            "EDF 需使用相同采样率和单位",
+        )
+        names = [v.label for v in data.signals]
+        fs = data.signals[0].sampling_frequency
+        unit = data.signals[0].physical_dimension.replace("uV", "µV")
+        x = np.stack([v.data for v in data.signals])
+        axis = "CT"
+    require(unit in ["V", "mV", "µV"] and 2 <= fs <= 8192, "电压单位或采样率不支持")
+    x = valid(x, x.ndim)
+    require(x.ndim in [1, 2, 3], "需要 [C,T] 或 [N,C,T]")
+    if x.ndim == 1:
+        x = x[None, :]
+    elif axis == "TC":
+        x = x.swapaxes(-1, -2)
+    shape = x.shape
+    require(
+        1 <= x.shape[-2] <= 64 and 32 <= x.shape[-1] <= 1000000 and x.size <= 1000000,
+        "通道应为 1–64，每通道至少 32 点，请核对轴",
+    )
+    trial_count = 1 if x.ndim == 2 else len(x)
+    require(c["trial"] < trial_count <= 256, "试次编号或试次数不支持")
+    if x.ndim == 3:
+        x = x[c["trial"]]
+    if labels is not None:
+        require(len(labels) == trial_count, "标签数必须与试次数一致")
+    names = names or [f"列 {i+1}" for i in range(len(x))]
+    if c["label"] >= 0:
+        j = c["label"]
+        require(j < len(x) and len(x) > 1, "标签列无效")
+        names.pop(j)
+        x = np.delete(x, j, axis=0)
+    x = x * {"V": 1e6, "mV": 1e3, "µV": 1}[unit]
+    require(np.max(abs(x)) < 1e12, "电压超出支持范围")
+    return x, dict(
+        shape=shape,
+        fs=fs,
+        unit=unit,
+        axis=axis,
+        names=names,
+        trials=trial_count,
+        label_count=0 if labels is None else len(labels),
+        excluded=c["label"],
+    )
+
+
+def imported(c, raw):
+    x, meta = load_data(c, raw)
+    r = inspect_signal(c, x, meta["fs"])
+    r.update(
+        fileHash=hashlib.sha256(raw).hexdigest(),
+        metadata={k: v for k, v in meta.items() if k != "names"},
+    )
+    r["limit"] += " 标签与非 EEG 列须在预览排除，缺少可靠分组时不评分。"
+    if c["freqs"]:
+        start, end = r["span"]
+        rows = filtering(x, meta["fs"], c["notch"], c["band"], c["low"], c["high"])[
+            :, start:end
+        ]
+        require(
+            len(x) <= 16 and end - start <= 4096 and c["h"] <= 4,
+            "本地 CCA 最多 16 通道、4096 点、4 阶",
+        )
+        out = cca(rows, meta["fs"], c["freqs"], c["h"])
+        r.update(out, candidates=c["freqs"])
+        r["metrics"]["预测 Hz"] = out["pred"]
+        r["steps"].append("处理后多通道 CCA")
+    return r
+
+
+REGISTRY = {
+    "cca": first,
+    "paired": paired,
+    "signal": demo_signal,
+    "mi": mi,
+    "p300": erp,
+    "file": imported,
+}
+
+
+def compute(c, raw=None):
+    lab = c["lab"]
+    require(lab in REGISTRY, "实验不存在")
+    r = REGISTRY[lab](c, raw) if lab == "file" else REGISTRY[lab](c)
+    meta = r.setdefault("metadata", {})
+    portable = r.pop("portable_sha256", None)
+    if lab != "file" and portable:
+        meta.update(
+            platform=sys.platform,
+            portable_sha256=portable,
+            portable_hash="SHA256(shape + rint(µV × 1e6) int64 LE C)",
+        )
+    meta.update(
+        sfreq_hz=r["fs"],
+        time_origin_s=None if lab == "file" else 0,
+        subject=None,
+        session=None,
+        run=None,
+        raw_unit=meta.get("unit", "µV"),
+        internal_unit="µV",
+        axis_convention="[start, end)",
+        event_codes={0: "非目标", 1: "目标"} if lab == "p300" else None,
+        channel_names={
+            "mi": ["C3", "C4", "Cz", "CPz"],
+            "p300": ["Fz", "Cz", "Pz"],
+            "signal": ["通道 1", "通道 2", "通道 3"],
+        }.get(lab, None if lab == "file" else r["channels"]),
+        generator=None if lab == "file" else lab + "@" + VERSION,
+    )
+    return clean(
+        dict(
+            **r,
+            cfg=c,
+            version=VERSION,
+            hash="SHA256(shape + float64 LE C)",
+            units="µV",
+            source="本地文件" if lab == "file" else "教学合成 · default_rng",
+            versions=dict(
+                python=platform.python_version(),
+                numpy=np.__version__,
+                scipy=(scipy.__version__ if "scipy" in globals() else None),
+                sklearn=(sklearn.__version__ if "sklearn" in globals() else None),
+            )
+        )
+    )
+def replay(record):
+    import pathlib
+
+    c = record["cfg"]
+    raw = None
+    if c["lab"] == "file":
+        if len(sys.argv) != 2 or not pathlib.Path(sys.argv[1]).is_file():
+            raise SystemExit("请指定原文件，例如 python replay.py path/to/data.npy")
+        raw = pathlib.Path(sys.argv[1]).read_bytes()
+        require(
+            hashlib.sha256(raw).hexdigest() == record["fileHash"],
+            "文件摘要不同，请重新选择原文件",
+        )
+    for expected in record.get("comparisons", []) + [record]:
+        r = compute(expected["cfg"], raw)
+        if r["fingerprint"] != expected["fingerprint"]:
+            meta = expected.get("metadata", {})
+            require(
+                expected["cfg"]["lab"] != "file"
+                and meta.get("platform") == "emscripten"
+                and sys.platform != "emscripten"
+                and meta.get("portable_sha256")
+                and meta["portable_sha256"] == r["metadata"].get("portable_sha256"),
+                "输入指纹不同，请检查版本、参数和数据",
+            )
+            print("跨平台复现：原始浮点字节不同，合成输入在 0.000001 µV 量化后指纹一致。")
+        for k, v in expected["metrics"].items():
+            got = r["metrics"][k]
+            require(
+                got == v
+                or (
+                    got is not None and v is not None and np.isclose(got, v, atol=1e-5)
+                ),
+                "指标不一致 " + k,
+            )
+        for key in ("preds", "pred", "scores"):
+            if expected.get(key) is not None:
+                require(
+                    np.allclose(r[key], expected[key], atol=1e-5), "预测或分数不一致"
+                )
+        print(
+            json.dumps(
+                dict(
+                    metrics=r["metrics"],
+                    fingerprint=r["fingerprint"],
+                    version=r["version"],
+                )
+            )
+        )
+
+
+def more_questions(q, val, num, test, extra, review, seed):
+    def exact(k, v, hint):
+        test(k, v, val(k), hint)
+
+    if q == "Q01":
+        for ch, n in [(2, 300) if review else (8, 512)] + ([(4, 128)] if extra else []):
+            opts = {
+                "试次 / 通道 / 时间": (1, ch, n),
+                "试次 / 时间 / 通道": (1, n, ch),
+                "通道 / 时间 / 试次": (ch, n, 1),
+            }
+            test(
+                "轴顺序",
+                (1, ch, n),
+                opts.get(val("axis")),
+                "批量轴在最前，时间在最后。",
+            )
+        test("1 V → µV", 1000000, num("scale"), "指数方向反了，1 V 对应一百万微伏。")
+    elif q == "Q02":
+        for fs, n, f in [(200, 500, 12) if review else (256, 512, 10)] + (
+            [(125, 375, 13), (100, 200, 8)] if extra else []
+        ):
+            t = np.arange(n) / fs
+            x = 5 + np.sin(2 * np.pi * f * t)
+            if f == 8:
+                x += np.sin(2 * np.pi * 22 * t)
+            z = x - x.mean() if val("dc") == "去均值并排除零频" else x
+            a = abs(np.fft.rfft(z))
+            k = np.flatnonzero(np.isclose(a, a.max(), rtol=1e-12, atol=0))[0]
+            actual = k * fs / n if val("hz") == "k × fs / N" else k
+            test(
+                f"{fs} Hz · {n} 点",
+                peak_hz(x, fs),
+                actual,
+                "检查是否保留直流，或把频点当成 Hz。",
+                abs(peak_hz(x, fs) - actual) < 1e-6,
+            )
+        exact("edge", "抛出 ValueError", "常量没有非零主频。")
+    elif q == "Q03":
+        for phase in [0.4 if review else 0] + ([0.9] if extra else []):
+            t = np.arange(2048) / 256
+            x = np.sin(20 * np.pi * t) + (1 + phase / 2) * np.sin(
+                100 * np.pi * t + phase
+            )
+            method = val("method")
+            y = (
+                np.zeros_like(x)
+                if method == "全部置零"
+                else filtering(
+                    x, 256, {"10 Hz 陷波": 10, "50 Hz 陷波": 50}.get(method, 0)
+                )
+            )
+            a, b = [abs(np.fft.rfft(z[256:-256])) for z in (x, y)]
+            for f in (10, 50):
+                ratio = b[6 * f] / a[6 * f]
+                test(
+                    f"{f} Hz · 相位 {phase}",
+                    "0.9–1.1" if f == 10 else "≤ 0.1",
+                    round(ratio, 6),
+                    "检查陷波中心，不能同时压掉 10 Hz。",
+                    0.9 <= ratio <= 1.1 if f == 10 else ratio <= 0.1,
+                )
+    elif q == "Q06":
+        for key, v in [
+            ("trials", "相同试次"),
+            ("start", "固定为 0"),
+            ("report", "逐窗正确数与总数"),
+        ]:
+            exact(key, v, "保持数据与起点，只变时长，保留全部计数。")
+        for i in range(1 + int(extra)):
+            rows = paired(dict(seed=(76 if review else seed) + i, h=1))["rows"]
+            test(
+                "配对基准 " + str(i + 1),
+                "3 个时长",
+                " / ".join(f"{r['n']/256}s {r['hits']}/{r['total']}" for r in rows),
+                "检查样本数。",
+                len(rows) == 3,
+            )
+    elif q == "Q07":
+        exact("mean", "每行", "去除同一通道的时间均值。")
+        exact("den", "T−1", "样本协方差使用 T−1。")
+        for x in [
+            np.array(
+                [[2, 4, 6], [1, 3, 5]] if review else [[1, 2, 3], [2, 4, 6]], float
+            )
+        ] + ([np.random.default_rng(seed).normal(4, 2, (8, 512))] if extra else []):
+            z = x - x.mean(axis=1 if val("mean") == "每行" else 0, keepdims=True)
+            out = (z @ z.T if val("mul") == "Z @ Z.T" else z.T @ z) / (
+                x.shape[1] - int(val("den") == "T−1")
+            )
+            expected = trial_cov(x)
+            test("矩阵形状", expected.shape, out.shape, "通道才是变量，检查乘法顺序。")
+            if expected.shape == out.shape:
+                test(
+                    "协方差左上角",
+                    expected[:2, :2],
+                    out[:2, :2],
+                    "逐行去均值，分母为 T−1。",
+                    np.allclose(out, expected, atol=1e-6, rtol=0)
+                    and np.allclose(out, out.T),
+                )
+        exact("edge", "抛出 ValueError", "T 必须大于 1。")
+    elif q == "Q08":
+        for n in [6 if review else 4] + ([8] if extra else []):
+            v = (
+                np.array([0, 2 if n == 6 else 4.0])
+                if n != 8
+                else np.array([1e-15, 3.0])
+            )
+            desired = np.log(np.maximum(v, 1e-12))
+            test(
+                "列索引",
+                [0, n - 1],
+                [0, n - 1] if val("cols") == "首尾列" else [n // 2 - 1, n // 2],
+                "要选两端。",
+            )
+            with np.errstate(divide="ignore", invalid="ignore"):
+                actual = (
+                    desired
+                    if val("log") == "下限 1e-12 后取一次 log"
+                    else np.log(desired if val("log") == "取两次 log" else v)
+                )
+            test(
+                "特征",
+                desired,
+                actual,
+                "零值先加下限，已经取对数的特征勿再处理。",
+                np.allclose(actual, desired),
+            )
+        exact("what", "提取成分", "模式与投影系数含义不同。")
+    elif q == "Q09":
+        test(
+            "交集点数",
+            64 if review else 128,
+            num("overlap"),
+            "同一源组，较小右端减较大左端。",
+        )
+        exact("split", "按源试次", "按原试次划分后再开窗。")
+        exact("fit", "仅训练折", "全量拟合已接触测试数据。")
+        if extra:
+            runs = mi(dict(seed=seed, noise=1, reg=0.02, low=8, high=30))
+            split = (runs if val("split") == "按源试次" else runs["bad"])["split"]
+            test("共享源 ID", [], split["shared"], "训练与测试共享源试次。")
+            test(
+                "拟合越界数",
+                0,
+                0 if val("fit") == "仅训练折" else len(split["test"]),
+                "测试窗参与拟合。",
+            )
+    elif q == "Q10":
+        event = 400 if review else 300
+        ep, y, keep = segment(
+            np.arange(1024).reshape(1, -1), [5, event, 760, 1000], [0, 1, 0, 1], 256
+        )
+        test("左端", event - 51, num("a"), "毫秒先除 1000，再乘采样率。")
+        exact("base", "事件前 51 点", "基线在刺激前。")
+        test("丢弃数", 4 - len(keep), num("drop"), "检查文件两侧的越界。")
+        if extra:
+            test(
+                "基线 µV",
+                0,
+                (
+                    float(ep[:, :, :51].mean())
+                    if val("base") == "事件前 51 点"
+                    else -102.5
+                ),
+                "检查基线均值。",
+            )
+    elif q == "Q11":
+        x = np.random.default_rng(seed).normal(
+            size=(48, 4, 256) if review else (100, 3, 256)
+        )
+        z = x[:, :, 64:102].mean(axis=2)
+        test(
+            "特征形状",
+            z.shape,
+            {
+                "试次 × 通道": z.shape,
+                "类别 × 通道": (2, x.shape[1]),
+                "试次 × 时间": (len(x), 256),
+            }.get(val("shape")),
+            "保留试次，沿时间求均值。",
+        )
+        exact("order", "保持原顺序", "不能单独打乱标签。")
+        exact("fit", "仅训练折 LDA", "测试折只预测。")
+        if extra:
+            r = erp(dict(seed=seed, noise=1, feature=250, shift=0))
+            test("留出预测", 40, len(r["preds"]), "检查分折。")
+    elif q == "Q12":
+        n = 30 if review else 20
+        result = binary(np.arange(100) < n, np.zeros(100, int))
+        for k, m in [("acc", "准确率"), ("rec", "召回率"), ("ba", "平衡准确率")]:
+            v = result["metrics"][m] * 100
+            test(
+                m + " %",
+                v,
+                num(k),
+                "检查正类与分母，填写百分数。",
+                abs(num(k) - v) <= 0.010000001,
+            )
+        if extra:
+            test("正类命中数", 0, round(num("rec") * n / 100, 3), "全部输出负类。")
+"""Guided practice. Run examples and submission tests use the same kernels."""
+
+
+QIDS = [f"Q{i:02}" for i in range(1, 13)]
+
+
+def grade(q, a, extra, review, seed, evidence):
+    require(q in QIDS, "题号无效")
+    rows = []
+
+    def test(title, expected, got, tip, ok=None):
+        passed = bool(expected == got if ok is None else ok)
+        rows.append(
+            dict(
+                title=title,
+                expected=str(expected),
+                got=str(got),
+                ok=passed,
+                tip="通过" if passed else tip,
+            )
+        )
+
+    def val(k):
+        return a.get(k, "")
+
+    def num(k):
+        try:
+            n = float(val(k))
+            return n if math.isfinite(n) else -999
+        except (ValueError, TypeError):
+            return -999
+
+    if q == "Q04":
+        for n in [256 if review else 512] + ([384] if extra else []):
+            fs = 256
+            h = int(min(4, max(1, num("h"))))
+            t = (
+                np.arange(n) / fs
+                if val("t") == "arange(N) / fs"
+                else np.linspace(0, n / fs, n)
+            )
+            phase = 2 * np.pi * 10 * np.arange(1, h + 1)[:, None] * t
+            y = np.vstack([np.sin(phase), np.cos(phase)])
+            if val("axis") != "参考 × 时间":
+                y = y.T
+            test(
+                f"N={n} · 末点 (s)",
+                (n - 1) / fs,
+                t[-1],
+                "时间轴含右端会改变采样间隔，检查 arange。",
+            )
+            test(
+                "参考矩阵 shape",
+                (4, n),
+                y.shape,
+                "正弦和余弦各占 H 行，时间沿列。",
+                y.shape == (4, n) and num("h") == 2,
+            )
+            test(
+                "参考值 · 最大误差",
+                "≤ 1e-8",
+                (
+                    format(np.max(abs(y - reference(10, fs, n, 2))), ".3g")
+                    if y.shape == (4, n)
+                    else "维度不同"
+                ),
+                "回到第 2 步核对相位与阶数。",
+                y.shape == (4, n)
+                and np.allclose(y, reference(10, fs, n, 2), atol=1e-8, rtol=0),
+            )
+    elif q == "Q05":
+        cases = [
+            first(dict(h=h, amp=amp, n=512, seed=seed))
+            for amp, h in [(2, 1), (2, 2), (0, 2)]
+        ]
+        expect = [r["pred"] for r in cases]
+        test(
+            "运行记录 · 预测 Hz",
+            expect,
+            [v.get("pred") for v in evidence],
+            "请在第一课依次运行三组，保持同一种子和 512 点。",
+            len(evidence) == 3
+            and all(
+                v.get("fingerprint") == r["fingerprint"]
+                and v.get("pred") == r["pred"]
+                and v.get("h") == h
+                for v, r, h in zip(evidence, cases, [1, 2, 2])
+            ),
+        )
+        test("① → ②", "模型", val("first"), "两次 EEG 指纹相同，比较参考阶数。")
+        test("② → ③", "信号", val("second"), "固定 H，比较 20 Hz 幅度。")
+        test(
+            "证据范围",
+            "可能存在独立干扰",
+            val("claim"),
+            "20 在四个候选中吗？哪个候选翻倍是 20？单窗无法证明来源。",
+        )
+        if extra or review:
+            x, _ = case(seed, 0)
+            r = cca(x[:, ::1], 256, [15, 12, 10, 8], 2)
+            test(
+                "候选换序 · 预测 Hz",
+                expect[-1],
+                r["pred"],
+                "检查候选和得分的对应关系。",
+            )
+    else:
+        more_questions(q, val, num, test, extra, review, seed)
+    return clean(dict(rows=rows, ok=all(v["ok"] for v in rows)))
+schema={'lab': {'enum': ['cca', 'paired', 'signal', 'mi', 'p300', 'file'], 'title': 'Lab', 'type': 'string'}, 'seed': {'default': 42, 'maximum': 2147483647, 'minimum': 0, 'title': 'Seed', 'type': 'integer'}, 'amp': {'default': 2, 'maximum': 4, 'minimum': 0, 'title': 'Amp', 'type': 'number'}, 'h': {'default': 1, 'maximum': 6, 'minimum': 1, 'title': 'H', 'type': 'integer'}, 'n': {'default': 512, 'maximum': 512, 'minimum': 16, 'title': 'N', 'type': 'integer'}, 'notch': {'default': 50, 'maximum': 100, 'minimum': 0, 'title': 'Notch', 'type': 'integer'}, 'band': {'default': False, 'title': 'Band', 'type': 'boolean'}, 'window': {'default': 'boxcar', 'enum': ['hann', 'boxcar', 'blackman'], 'title': 'Window', 'type': 'string'}, 'tone': {'default': 10, 'exclusiveMaximum': 400, 'exclusiveMinimum': 0, 'title': 'Tone', 'type': 'number'}, 'start': {'default': 256, 'maximum': 1000000, 'minimum': 0, 'title': 'Start', 'type': 'integer'}, 'length': {'default': 1536, 'maximum': 16384, 'minimum': 16, 'title': 'Length', 'type': 'integer'}, 'channel': {'default': 0, 'maximum': 63, 'minimum': 0, 'title': 'Channel', 'type': 'integer'}, 'low': {'default': 8, 'maximum': 100, 'minimum': 0.1, 'title': 'Low', 'type': 'number'}, 'high': {'default': 30, 'maximum': 120, 'minimum': 1, 'title': 'High', 'type': 'number'}, 'noise': {'default': 1, 'maximum': 5, 'minimum': 0.1, 'title': 'Noise', 'type': 'number'}, 'reg': {'default': 0.02, 'maximum': 0.99, 'minimum': 0, 'title': 'Reg', 'type': 'number'}, 'shift': {'default': 0, 'maximum': 150, 'minimum': -150, 'title': 'Shift', 'type': 'integer'}, 'feature': {'default': 250, 'maximum': 480, 'minimum': 0, 'title': 'Feature', 'type': 'integer'}, 'fmt': {'default': 'csv', 'enum': ['csv', 'npy', 'npz', 'edf'], 'title': 'Fmt', 'type': 'string'}, 'axis': {'default': 'TC', 'enum': ['CT', 'TC'], 'title': 'Axis', 'type': 'string'}, 'unit': {'default': 'µV', 'enum': ['V', 'mV', 'µV'], 'title': 'Unit', 'type': 'string'}, 'fs': {'default': 256, 'maximum': 8192, 'minimum': 2, 'title': 'Fs', 'type': 'number'}, 'label': {'default': -1, 'maximum': 63, 'minimum': -1, 'title': 'Label', 'type': 'integer'}, 'trial': {'default': 0, 'maximum': 255, 'minimum': 0, 'title': 'Trial', 'type': 'integer'}, 'freqs': {'items': {'type': 'number'}, 'maxItems': 12, 'title': 'Freqs', 'type': 'array'}}
+"""Bridge for the static edition. Only fixed module functions can run here."""
+import base64
+
+
+def validate_cfg(c):
+    keys = set(c)
+    require(not keys.difference(schema), "包含未知参数")
+    for k, spec in schema.items():
+        if k not in c:
+            if 'default' in spec:
+                c[k]=spec['default']
+            elif k == 'freqs':
+                c[k]=[]
+            else:
+                raise ValueError("缺少参数 " + k)
+        v=c[k]
+        if spec['type'] in ['number','integer']:
+            require(type(v) in (int,float) and math.isfinite(v), '数值无效 '+k)
+            if spec['type']=='integer':
+                require(v==int(v), '需要整数 '+k)
+                c[k]=int(v)
+            require(spec.get('minimum',-np.inf)<=v<=spec.get('maximum',np.inf) and
+                    spec.get('exclusiveMinimum',-np.inf)<v<spec.get('exclusiveMaximum',np.inf),'参数超界 '+k)
+        elif 'enum' in spec:
+            require(v in spec['enum'], '参数无效 '+k)
+        elif spec['type']=='boolean':
+            require(type(v)==bool, '需要布尔开关')
+        elif k=='freqs':
+            require(type(v)==list and len(v)<=12 and all(type(f) in (float,int) and math.isfinite(f) for f in v),'频率列表无效')
+    return c
+
+
+def process_request(payload):
+    p=json.loads(payload)
+    data=p['data']
+    if p['action']=='grade':
+        require(type(data['seed'])==int and 0<=data['seed']<=2147483647,'种子无效')
+        return grade(**data)
+    c=validate_cfg(data['config'])
+    raw=None
+    if c['lab']=='file':
+        require(len(data.get('raw',''))<=5600000,'文件超过限制')
+        raw=base64.b64decode(data['raw'],validate=True)
+    if p['action']=='preview':
+        x,meta=load_data(c,raw)
+        return clean({**meta,"preview":x[:,:4]})
+    require(p['action']=='run','不支持的操作')
+    return compute(c,raw)
+
+
+def process_json(payload):
+    try:
+        return json.dumps(process_request(payload),allow_nan=False,ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"error":str(exc)[:180] or "参数或文件无效"},ensure_ascii=False)
