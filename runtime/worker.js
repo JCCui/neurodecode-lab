@@ -1,8 +1,42 @@
+// Only installed inside the site's dedicated calculation or sandbox workers.
+// Pyodide fetches compiled assets in parallel. Transient CDN disconnects can
+// arrive after headers, so verify that the whole response is readable.
+const ndFetch = self.fetch.bind(self);
+async function ndRetry(fn) {
+  for (let i = 0; ; i++) {
+    try {
+      return await fn(i);
+    } catch (error) {
+      if (i === 3 || error.name === "AbortError") throw error;
+      await new Promise((resolve) =>
+        setTimeout(resolve, 450 * 2 ** i + Math.random() * 250),
+      );
+    }
+  }
+}
+self.fetch = (resource, opts) => {
+  const path = new URL(resource.url || resource, self.location.href);
+  if (!/\.(?:whl|zip|wasm|js|json|txt)$/.test(path.pathname))
+    return ndFetch(resource, opts);
+  return ndRetry(async (attempt) => {
+    const response = await ndFetch(
+      resource,
+      attempt ? { ...opts, cache: "reload" } : opts,
+    );
+    if (!response.ok) throw Error("组件下载失败 " + response.status);
+    await response.clone().arrayBuffer();
+    return response;
+  });
+};
+async function loadRuntimeScript(path) {
+  await ndRetry(() => importScripts(path));
+}
+
 // This worker belongs to an opaque sandbox. It never receives user EEG.
 self.onmessage = async ({ data }) => {
   try {
     const dir = "__RUNNER__/";
-    importScripts(dir + "pyodide.js");
+    await loadRuntimeScript(dir + "pyodide.js");
     const py = await loadPyodide({
       indexURL: dir,
       stdout: () => {},
